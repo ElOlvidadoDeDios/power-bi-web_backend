@@ -22,6 +22,8 @@ import balanceGerencialRoutes from "./balanceGerencial";
 import moraProductoRoutes from "./moraProducto";
 import plazoFijoRoutes from "./plazoFijo";
 import reporteConsolidadoRoutes from "./reporteConsolidado";
+import bonosRoutes from "./bonos";
+import memorandumsRoutes from "./memorandums";
 
 const router: IRouter = Router();
 
@@ -47,5 +49,7 @@ router.use(balanceGerencialRoutes);
 router.use(moraProductoRoutes);
 router.use(plazoFijoRoutes);
 router.use(reporteConsolidadoRoutes);
+router.use(bonosRoutes);
+router.use(memorandumsRoutes);
 
 export default router;

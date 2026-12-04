@@ -7,10 +7,17 @@ router.post(
   ["/reporte-consolidado", "/api/reporte-consolidado"],
   async (req: Request, res: Response) => {
     try {
-      const baseUrl = (
-        process.env.GEODILE_API_BASE_URL || "http://192.168.3.34:8080"
-      ).replace(/\/$/, "");
+      const baseUrl = (process.env.GEODILE_API_BASE_URL || "").trim().replace(/\/$/, "");
       const token = process.env.GEODILE_API_TOKEN || "";
+
+      if (!baseUrl) {
+        return res.status(500).json({
+          status: false,
+          count: 0,
+          message: "Servicio de Reporte Consolidado no configurado en el servidor.",
+          data: [],
+        });
+      }
 
       const { fecha_ini, fecha_fin, periodo } = req.body || {};
 
@@ -45,9 +52,7 @@ router.post(
       return res.status(502).json({
         status: false,
         count: 0,
-        message:
-          error?.message ||
-          "No se pudo conectar con el servidor de Reporte Consolidado (192.168.3.34:8080)",
+        message: "No se pudo conectar con el servicio de Reporte Consolidado.",
         data: [],
       });
     }

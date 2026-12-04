@@ -4,6 +4,7 @@ node_modules
 # Carpetas
 dist/*
 lib/*
+dist/
 
 # Build outputs
 dist-ssr

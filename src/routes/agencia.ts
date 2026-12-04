@@ -92,7 +92,7 @@ router.get(["/agencia", "/api/agencia"], async (req: Request, res: Response) => 
             CASE A.IdSAgencia WHEN '01' THEN 'Wanchaq' WHEN '02' THEN 'San Jerónimo' WHEN '03' THEN 'Quillabamba' WHEN '04' THEN 'Sicuani' WHEN '05' THEN 'Molino' WHEN '06' THEN 'Juliaca' WHEN '07' THEN 'Lima Los Olivos' WHEN '08' THEN 'Tica Tica' WHEN '09' THEN 'Magisterio' WHEN '10' THEN 'Lima SJL' WHEN '11' THEN 'Chiclayo' WHEN '12' THEN 'Arequipa' WHEN '13' THEN 'Pucallpa' ELSE 'Otra Agencia' END AS agency,
             A.Asesor AS asesor, 
             A.MetaAsesor AS metaAsesor,
-            ((ISNULL(F.Desembolsos, 0) - ISNULL(F.Repagos, 0)) - ISNULL(S.Mora150, 0)) AS crecimientoNeto150, 
+            ((ISNULL(F.Desembolsos, 0) - ISNULL(F.Repagos, 0)) - CASE WHEN @periodo >= '202612' THEN ISNULL(S.MoraDeficiente, 0) ELSE ISNULL(S.Mora150, 0) END) AS crecimientoNeto150,
             ISNULL(F.Desembolsos, 0) AS amountAchieved, 
             ISNULL(F.Repagos, 0) AS repagos, 
             ISNULL(S.TEA, 0) AS tea, 
@@ -153,7 +153,7 @@ router.get(["/agencia", "/api/agencia"], async (req: Request, res: Response) => 
         )
         SELECT 
             CASE R.IdSAgencia WHEN '01' THEN 'Wanchaq' WHEN '02' THEN 'San Jerónimo' WHEN '03' THEN 'Quillabamba' WHEN '04' THEN 'Sicuani' WHEN '05' THEN 'Molino' WHEN '06' THEN 'Juliaca' WHEN '07' THEN 'Lima Los Olivos' WHEN '08' THEN 'Tica Tica' WHEN '09' THEN 'Magisterio' WHEN '10' THEN 'Lima SJL' WHEN '11' THEN 'Chiclayo' WHEN '12' THEN 'Arequipa' WHEN '13' THEN 'Pucallpa' ELSE 'Otra Agencia' END AS agency,
-            R.Recuperador AS recuperador, ((ISNULL(F.Desembolsos, 0) - ISNULL(F.Repagos, 0)) - ISNULL(S.Mora150, 0)) AS crecimientoNeto150, ISNULL(F.Repagos, 0) AS repagos, ISNULL(NULLIF(MS.CarteraInicial, 0), ISNULL(S.Cartera, 0)) AS carteraInicio,
+            R.Recuperador AS recuperador, ((ISNULL(F.Desembolsos, 0) - ISNULL(F.Repagos, 0)) - CASE WHEN @periodo >= '202612' THEN ISNULL(S.MoraDeficiente, 0) ELSE ISNULL(S.Mora150, 0) END) AS crecimientoNeto150, ISNULL(F.Repagos, 0) AS repagos, ISNULL(NULLIF(MS.CarteraInicial, 0), ISNULL(S.Cartera, 0)) AS carteraInicio,
             (MS.MetaMoraCPP * ISNULL(NULLIF(MS.CarteraInicial, 0), ISNULL(S.Cartera, 0))) AS moraCppMax, ISNULL(S.MoraCPP, 0) AS moraCppActual, (MS.MetaMoraDeficiente * ISNULL(NULLIF(MS.CarteraInicial, 0), ISNULL(S.Cartera, 0))) AS moraDefMax, ISNULL(S.MoraDeficiente, 0) AS moraDefActual
         FROM CTE_Rec_List R LEFT JOIN CTE_Flow_Rec F ON R.IdSAsesor = F.IdSAsesor LEFT JOIN CTE_Stock_Rec S ON R.IdSAsesor = S.IdSAsesor LEFT JOIN CTE_MetasStock_Rec MS ON R.IdSAsesor = MS.IdSAsesor ORDER BY moraCppActual DESC;
 

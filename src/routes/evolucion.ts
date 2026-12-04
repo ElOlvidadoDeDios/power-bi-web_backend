@@ -124,7 +124,7 @@ router.get(["/evolucion", "/api/evolucion"], async (req: Request, res: Response)
             ISNULL(F.Repagos, 0) AS repagos,
             ISNULL(F.ColocacionNumReal, 0) AS colocacionNumReal,
             (ISNULL(F.ColocacionMonto, 0) - ISNULL(F.Repagos, 0)) AS crecimientoBruto,
-            ((ISNULL(F.ColocacionMonto, 0) - ISNULL(F.Repagos, 0)) - ISNULL(S.Mora150Total, 0)) AS crecimientoNeto150,
+            ((ISNULL(F.ColocacionMonto, 0) - ISNULL(F.Repagos, 0)) - CASE WHEN S.Periodo >= '202612' THEN ISNULL(S.Mora31Total, 0) ELSE ISNULL(S.Mora150Total, 0) END) AS crecimientoNeto150,
             CASE WHEN @asesor <> '' THEN (ISNULL(F.MetaNumAsesor, 30) * 2500) ELSE ISNULL(MA.MetaMontoAgencia, 0) END AS colocacionMeta,
             CASE WHEN @asesor <> '' THEN ISNULL(F.MetaNumAsesor, 30) ELSE ISNULL(MA.MetaNumAgencia, 0) END AS colocacionNumMeta,
             COALESCE(NULLIF(CI.CarteraInicial, 0), S.CarteraStock, 0) AS carteraTotal,

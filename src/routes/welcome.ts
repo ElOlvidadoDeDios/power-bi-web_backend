@@ -4,6 +4,7 @@ import sql from "mssql";
 import { pool } from "../lib/db";
 import { getCombinedVersionSignature } from "../middlewares/smartCache";
 import { AGENCY_NAMES, sqlCaseAgencia, resolveAgencyCode } from "../lib/agencies";
+import { requireAuth, requireScope, isAuthEnforceEnabled } from "../middlewares/auth";
 
 const router = Router();
 
@@ -319,8 +320,8 @@ router.get(["/welcome/init", "/api/welcome/init"], async (req: Request, res: Res
             ISNULL(ANT.carteraTotal, 0) AS carteraTotalAnt,
             (ISNULL(ACT.montoLogrado, 0) - ISNULL(ACT.repagos, 0)) AS crecimientoBruto,
             (ISNULL(ANT.montoLogrado, 0) - ISNULL(ANT.repagos, 0)) AS crecimientoBrutoAnt,
-            ((ISNULL(ACT.montoLogrado, 0) - ISNULL(ACT.repagos, 0)) - ISNULL(ACT.mora150, 0)) AS crecimientoNeto150,
-            ((ISNULL(ANT.montoLogrado, 0) - ISNULL(ANT.repagos, 0)) - ISNULL(ANT.mora150, 0)) AS crecimientoNeto150Ant,
+            ((ISNULL(ACT.montoLogrado, 0) - ISNULL(ACT.repagos, 0)) - CASE WHEN ACT.Periodo >= '202612' THEN ISNULL(ACT.moraDeficiente, 0) ELSE ISNULL(ACT.mora150, 0) END) AS crecimientoNeto150,
+((ISNULL(ANT.montoLogrado, 0) - ISNULL(ANT.repagos, 0)) - CASE WHEN ANT.Periodo >= '202612' THEN ISNULL(ANT.moraDeficiente, 0) ELSE ISNULL(ANT.mora150, 0) END) AS crecimientoNeto150Ant,
             ISNULL(ACT.moraCpp, 0) AS moraCpp,
             ISNULL(ANT.moraCpp, 0) AS moraCppAnt,
             ISNULL(ACT.moraDeficiente, 0) AS moraDeficiente,
@@ -758,376 +759,460 @@ router.get(["/welcome/init", "/api/welcome/init"], async (req: Request, res: Res
 });
 
 // GUARDAR METAS DIARIAS Y PROYECCIONES (UNIFICADO EN fct_metas_diarias_control)
-router.post(["/welcome/metas-diarias", "/api/welcome/metas-diarias"], async (req: Request, res: Response) => {
-  try {
-    await ensureWelcomeTables();
-    const { filas, usuarioNombre, usuarioRol, autoCalcFaltantesDiarios } = req.body;
+router.post(
+  ["/welcome/metas-diarias", "/api/welcome/metas-diarias"],
+  requireAuth,
+  requireScope("GLOBAL", "AGENCIA"),
+  async (req: Request, res: Response) => {
+    try {
+      await ensureWelcomeTables();
+      const { filas, usuarioNombre, usuarioRol, autoCalcFaltantesDiarios } = req.body;
+      const actorNombre = req.authUser?.razon || req.authUser?.email || usuarioNombre || "Usuario";
+      const actorRol = req.authUser?.role || usuarioRol || "SUPER_ADMIN";
 
-    if (typeof autoCalcFaltantesDiarios === "boolean") {
-      const cfgRes = await pool.request().query(`
-        SELECT TOP 1 [Config_Json] FROM [DWH_Gestion_Cartera].[dbo].[cfg_sistema_control] WHERE [Id] = 1
-      `);
-      let fullJson: any = {};
+      const puedeCambiarAutoCalc = !req.authUser || req.authUser.scope === "GLOBAL";
+      if (typeof autoCalcFaltantesDiarios === "boolean" && puedeCambiarAutoCalc) {
+        const cfgRes = await pool.request().query(`
+          SELECT TOP 1 [Config_Json] FROM [DWH_Gestion_Cartera].[dbo].[cfg_sistema_control] WHERE [Id] = 1
+        `);
+        let fullJson: any = {};
+        try {
+          fullJson = cfgRes.recordset?.[0]?.Config_Json
+            ? JSON.parse(cfgRes.recordset[0].Config_Json)
+            : {};
+        } catch {}
+        fullJson.daemon = {
+          ...(fullJson.daemon || {}),
+          autoCalcFaltantesDiarios,
+        };
+        await pool
+          .request()
+          .input("json", sql.NVarChar(sql.MAX), JSON.stringify(fullJson))
+          .input("autor", sql.VarChar(150), String(actorNombre).slice(0, 150))
+          .input("rol", sql.VarChar(60), String(actorRol).slice(0, 60))
+          .query(`
+            IF EXISTS (SELECT 1 FROM [DWH_Gestion_Cartera].[dbo].[cfg_sistema_control] WHERE [Id] = 1)
+              UPDATE [DWH_Gestion_Cartera].[dbo].[cfg_sistema_control]
+              SET [Config_Json] = @json, [Actualizado_Por] = @autor, [Usuario_Rol] = @rol, [Fecha_Actualizacion] = GETDATE()
+              WHERE [Id] = 1;
+            ELSE
+              INSERT INTO [DWH_Gestion_Cartera].[dbo].[cfg_sistema_control] ([Id], [Config_Json], [Actualizado_Por], [Usuario_Rol])
+              VALUES (1, @json, @autor, @rol);
+          `);
+      }
+
+      if (!Array.isArray(filas) || filas.length === 0) {
+        return res.json({ ok: true, message: "Configuración de cálculo actualizada" });
+      }
+
+      // Un Administrador de Agencia solo puede editar la proyección de su propia agencia
+      let filasPermitidas = filas;
+      if (req.authUser?.scope === "AGENCIA" && req.authUser.idAge) {
+        filasPermitidas = filas.filter(
+          (f: any) =>
+            (resolveAgencyCode(f.idAgencia || f.agencia) || "").slice(0, 2) === req.authUser!.idAge
+        );
+        if (filasPermitidas.length === 0) {
+          if (isAuthEnforceEnabled()) {
+            return res.status(403).json({
+              ok: false,
+              message: "Solo puedes modificar proyecciones de tu propia agencia.",
+            });
+          }
+          console.warn(
+            `[AUTH-AUDIT] Admin agencia ${req.authUser.idAge} intentó editar otra agencia en /welcome/metas-diarias`
+          );
+          filasPermitidas = filas;
+        }
+      }
+
+      const transaction = new sql.Transaction(pool);
+      await transaction.begin();
+
       try {
-        fullJson = cfgRes.recordset?.[0]?.Config_Json
-          ? JSON.parse(cfgRes.recordset[0].Config_Json)
-          : {};
-      } catch {}
-      fullJson.daemon = {
-        ...(fullJson.daemon || {}),
-        autoCalcFaltantesDiarios,
-      };
+        for (const f of filasPermitidas) {
+          const idAge = (resolveAgencyCode(f.idAgencia || f.agencia) || "01").slice(0, 2);
+          const opFaltantes = Math.round(Number(f.opFaltantesDia || 0));
+          const crecFaltante = Number(f.crecFaltanteDia || 0);
+          const sugOp = opFaltantes + 1;
+          const sugMonto = crecFaltante + 500;
+          const proyOp =
+            f.proyeccionColocacion !== undefined
+              ? Math.round(Number(f.proyeccionColocacion || 0))
+              : 0;
+          const proyMonto = f.proyeccionMonto !== undefined ? Number(f.proyeccionMonto || 0) : 0;
+
+          await new sql.Request(transaction)
+            .input("idAge", sql.VarChar(2), idAge)
+            .input("opFaltantes", sql.Int, opFaltantes)
+            .input("crecFaltante", sql.Float, crecFaltante)
+            .input("sugOp", sql.Int, sugOp)
+            .input("sugMonto", sql.Float, sugMonto)
+            .input("proyOp", sql.Int, proyOp)
+            .input("proyMonto", sql.Float, proyMonto)
+            .input("autor", sql.VarChar(150), String(actorNombre).slice(0, 150))
+            .query(`
+              DECLARE @Hoy DATE = CAST(DATEADD(hour, -5, GETUTCDATE()) AS DATE);
+
+              IF EXISTS (SELECT 1 FROM [DWH_Gestion_Cartera].[dbo].[fct_metas_diarias_control] WHERE [Fecha] = @Hoy AND [IdSAgencia] = @idAge)
+              BEGIN
+                UPDATE [DWH_Gestion_Cartera].[dbo].[fct_metas_diarias_control]
+                SET
+                  [Op_Faltantes_Dia] = CASE WHEN @opFaltantes > 0 THEN @opFaltantes ELSE [Op_Faltantes_Dia] END,
+                  [Crec_Faltante_Dia] = CASE WHEN @crecFaltante > 0 THEN @crecFaltante ELSE [Crec_Faltante_Dia] END,
+                  [Sugerencia_Op_Gerencia] = (CASE WHEN @opFaltantes > 0 THEN @opFaltantes ELSE [Op_Faltantes_Dia] END) + 1,
+                  [Sugerencia_Monto_Gerencia] = (CASE WHEN @crecFaltante > 0 THEN @crecFaltante ELSE [Crec_Faltante_Dia] END) + 500,
+                  [Proy_Op_Admin] = @proyOp,
+                  [Proy_Monto_Admin] = @proyMonto,
+                  [Actualizado_Por] = @autor,
+                  [Rol_Editor] = 'WEB_PENDIENTE_SYNC',
+                  [Fecha_Actualizacion] = GETDATE()
+                WHERE [Fecha] = @Hoy AND [IdSAgencia] = @idAge;
+              END
+              ELSE
+              BEGIN
+                INSERT INTO [DWH_Gestion_Cartera].[dbo].[fct_metas_diarias_control]
+                  ([Fecha], [IdSAgencia], [Op_Faltantes_Dia], [Crec_Faltante_Dia],
+                   [Sugerencia_Op_Gerencia], [Sugerencia_Monto_Gerencia],
+                   [Proy_Op_Admin], [Proy_Monto_Admin],
+                   [Actualizado_Por], [Rol_Editor], [Fecha_Actualizacion])
+                VALUES
+                  (@Hoy, @idAge, @opFaltantes, @crecFaltante, @sugOp, @sugMonto, @proyOp, @proyMonto, @autor, 'WEB_PENDIENTE_SYNC', GETDATE());
+              END
+            `);
+        }
+
+        await new sql.Request(transaction).query(`
+          UPDATE [DWH_Gestion_Cartera].[dbo].[Log_Actualizacion]
+          SET [UltimaActualizacion] = GETDATE()
+          WHERE [Id] IN (1, 5);
+        `);
+
+        await transaction.commit();
+        res.json({ ok: true, message: "Metas y proyecciones diarias guardadas en DWH_Gestion_Cartera" });
+      } catch (err) {
+        await transaction.rollback();
+        throw err;
+      }
+    } catch (error) {
+      console.error("Error guardando metas diarias:", error);
+      res.status(500).json({ error: "Error al guardar las metas diarias" });
+    }
+  }
+);
+
+router.post(
+  ["/welcome/meta-asesor", "/api/welcome/meta-asesor"],
+  requireAuth,
+  requireScope("GLOBAL", "AGENCIA", "ASESOR"),
+  async (req: Request, res: Response) => {
+    try {
+      await ensureWelcomeTables();
+      const { idAsesor, asesorNombre, idAgencia, metaOpDia, metaMontoDia } = req.body;
+      const idAge = (
+        resolveAgencyCode(idAgencia || req.authUser?.idAge) || "01"
+      ).slice(0, 2);
+      const codigoAsesor = String(
+        idAsesor || req.authUser?.idUser || req.authUser?.dni || asesorNombre || "ASESOR"
+      )
+        .trim()
+        .slice(0, 30);
+      const nombreFinal = String(
+        req.authUser?.razon || asesorNombre || codigoAsesor
+      ).slice(0, 150);
+
       await pool
         .request()
-        .input("json", sql.NVarChar(sql.MAX), JSON.stringify(fullJson))
-        .input("autor", sql.VarChar(150), String(usuarioNombre || "Super Admin").slice(0, 150))
-        .input("rol", sql.VarChar(60), String(usuarioRol || "SUPER_ADMIN").slice(0, 60))
+        .input("idAsesor", sql.VarChar(30), codigoAsesor)
+        .input("idAge", sql.VarChar(2), idAge)
+        .input("nombre", sql.VarChar(150), nombreFinal)
+        .input("op", sql.Int, Number(metaOpDia || 0))
+        .input("monto", sql.Float, Number(metaMontoDia || 0))
         .query(`
-          IF EXISTS (SELECT 1 FROM [DWH_Gestion_Cartera].[dbo].[cfg_sistema_control] WHERE [Id] = 1)
-            UPDATE [DWH_Gestion_Cartera].[dbo].[cfg_sistema_control]
-            SET [Config_Json] = @json, [Actualizado_Por] = @autor, [Usuario_Rol] = @rol, [Fecha_Actualizacion] = GETDATE()
-            WHERE [Id] = 1;
+          DECLARE @Hoy DATE = CAST(DATEADD(hour, -5, GETUTCDATE()) AS DATE);
+          IF EXISTS (SELECT 1 FROM [DWH_Gestion_Cartera].[dbo].[fct_metas_diarias_asesor] WHERE [Fecha] = @Hoy AND [IdSAsesor] = @idAsesor)
+          BEGIN
+            UPDATE [DWH_Gestion_Cartera].[dbo].[fct_metas_diarias_asesor]
+            SET [Meta_Op_Dia] = @op, [Meta_Monto_Dia] = @monto, [AsesorNombre] = @nombre, [Fecha_Actualizacion] = GETDATE()
+            WHERE [Fecha] = @Hoy AND [IdSAsesor] = @idAsesor;
+          END
           ELSE
-            INSERT INTO [DWH_Gestion_Cartera].[dbo].[cfg_sistema_control] ([Id], [Config_Json], [Actualizado_Por], [Usuario_Rol])
-            VALUES (1, @json, @autor, @rol);
-        `);
-    }
-
-    if (!Array.isArray(filas) || filas.length === 0) {
-      return res.json({ ok: true, message: "Configuración de cálculo actualizada" });
-    }
-
-    const transaction = new sql.Transaction(pool);
-    await transaction.begin();
-
-    try {
-      for (const f of filas) {
-        const idAge = (resolveAgencyCode(f.idAgencia || f.agencia) || "01").slice(0, 2);
-        const opFaltantes = Math.round(Number(f.opFaltantesDia || 0));
-        const crecFaltante = Number(f.crecFaltanteDia || 0);
-        const sugOp = opFaltantes + 1;
-        const sugMonto = crecFaltante + 500;
-        const proyOp = f.proyeccionColocacion !== undefined ? Math.round(Number(f.proyeccionColocacion || 0)) : 0;
-        const proyMonto = f.proyeccionMonto !== undefined ? Number(f.proyeccionMonto || 0) : 0;
-
-        await new sql.Request(transaction)
-          .input("idAge", sql.VarChar(2), idAge)
-          .input("opFaltantes", sql.Int, opFaltantes)
-          .input("crecFaltante", sql.Float, crecFaltante)
-          .input("sugOp", sql.Int, sugOp)
-          .input("sugMonto", sql.Float, sugMonto)
-          .input("proyOp", sql.Int, proyOp)
-          .input("proyMonto", sql.Float, proyMonto)
-          .input("autor", sql.VarChar(150), String(usuarioNombre || "Usuario").slice(0, 150))
-          .query(`
-            DECLARE @Hoy DATE = CAST(DATEADD(hour, -5, GETUTCDATE()) AS DATE);
-
-            IF EXISTS (SELECT 1 FROM [DWH_Gestion_Cartera].[dbo].[fct_metas_diarias_control] WHERE [Fecha] = @Hoy AND [IdSAgencia] = @idAge)
-            BEGIN
-              UPDATE [DWH_Gestion_Cartera].[dbo].[fct_metas_diarias_control]
-              SET
-                [Op_Faltantes_Dia] = CASE WHEN @opFaltantes > 0 THEN @opFaltantes ELSE [Op_Faltantes_Dia] END,
-                [Crec_Faltante_Dia] = CASE WHEN @crecFaltante > 0 THEN @crecFaltante ELSE [Crec_Faltante_Dia] END,
-                [Sugerencia_Op_Gerencia] = (CASE WHEN @opFaltantes > 0 THEN @opFaltantes ELSE [Op_Faltantes_Dia] END) + 1,
-                [Sugerencia_Monto_Gerencia] = (CASE WHEN @crecFaltante > 0 THEN @crecFaltante ELSE [Crec_Faltante_Dia] END) + 500,
-                [Proy_Op_Admin] = @proyOp,
-                [Proy_Monto_Admin] = @proyMonto,
-                [Actualizado_Por] = @autor,
-                [Rol_Editor] = 'WEB_PENDIENTE_SYNC',
-                [Fecha_Actualizacion] = GETDATE()
-              WHERE [Fecha] = @Hoy AND [IdSAgencia] = @idAge;
-            END
-            ELSE
-            BEGIN
-              INSERT INTO [DWH_Gestion_Cartera].[dbo].[fct_metas_diarias_control]
-                ([Fecha], [IdSAgencia], [Op_Faltantes_Dia], [Crec_Faltante_Dia],
-                 [Sugerencia_Op_Gerencia], [Sugerencia_Monto_Gerencia],
-                 [Proy_Op_Admin], [Proy_Monto_Admin],
-                 [Actualizado_Por], [Rol_Editor], [Fecha_Actualizacion])
-              VALUES
-                (@Hoy, @idAge, @opFaltantes, @crecFaltante, @sugOp, @sugMonto, @proyOp, @proyMonto, @autor, 'WEB_PENDIENTE_SYNC', GETDATE());
-            END
-          `);
-      }
-
-      await new sql.Request(transaction).query(`
-        UPDATE [DWH_Gestion_Cartera].[dbo].[Log_Actualizacion]
-        SET [UltimaActualizacion] = GETDATE()
-        WHERE [Id] IN (1, 5);
-      `);
-
-      await transaction.commit();
-      res.json({ ok: true, message: "Metas y proyecciones diarias guardadas en DWH_Gestion_Cartera" });
-    } catch (err) {
-      await transaction.rollback();
-      throw err;
-    }
-  } catch (error) {
-    console.error("Error guardando metas diarias:", error);
-    res.status(500).json({ error: "Error al guardar las metas diarias" });
-  }
-});
-
-router.post(["/welcome/meta-asesor", "/api/welcome/meta-asesor"], async (req: Request, res: Response) => {
-  try {
-    await ensureWelcomeTables();
-    const { idAsesor, asesorNombre, idAgencia, metaOpDia, metaMontoDia } = req.body;
-    const idAge = (resolveAgencyCode(idAgencia) || "01").slice(0, 2);
-    const codigoAsesor = String(idAsesor || asesorNombre || "ASESOR").trim().slice(0, 30);
-
-    await pool.request()
-      .input("idAsesor", sql.VarChar(30), codigoAsesor)
-      .input("idAge", sql.VarChar(2), idAge)
-      .input("nombre", sql.VarChar(150), String(asesorNombre || codigoAsesor).slice(0, 150))
-      .input("op", sql.Int, Number(metaOpDia || 0))
-      .input("monto", sql.Float, Number(metaMontoDia || 0))
-      .query(`
-        DECLARE @Hoy DATE = CAST(DATEADD(hour, -5, GETUTCDATE()) AS DATE);
-        IF EXISTS (SELECT 1 FROM [DWH_Gestion_Cartera].[dbo].[fct_metas_diarias_asesor] WHERE [Fecha] = @Hoy AND [IdSAsesor] = @idAsesor)
-        BEGIN
-          UPDATE [DWH_Gestion_Cartera].[dbo].[fct_metas_diarias_asesor]
-          SET [Meta_Op_Dia] = @op, [Meta_Monto_Dia] = @monto, [AsesorNombre] = @nombre, [Fecha_Actualizacion] = GETDATE()
-          WHERE [Fecha] = @Hoy AND [IdSAsesor] = @idAsesor;
-        END
-        ELSE
-        BEGIN
-          INSERT INTO [DWH_Gestion_Cartera].[dbo].[fct_metas_diarias_asesor]
-            ([Fecha], [IdSAgencia], [IdSAsesor], [AsesorNombre], [Meta_Op_Dia], [Meta_Monto_Dia], [Fecha_Actualizacion])
-          VALUES (@Hoy, @idAge, @idAsesor, @nombre, @op, @monto, GETDATE());
-        END
-        IF EXISTS (SELECT 1 FROM [DWH_Gestion_Cartera].[dbo].[Log_Actualizacion] WHERE [Id] = 1)
-          UPDATE [DWH_Gestion_Cartera].[dbo].[Log_Actualizacion] SET [UltimaActualizacion] = GETDATE() WHERE [Id] = 1;
-      `);
-
-    res.json({ ok: true, message: "Meta registrada con éxito." });
-  } catch (error) {
-    console.error("Error guardando meta diaria de asesor:", error);
-    res.status(500).json({ error: "Error guardando meta diaria del analista" });
-  }
-});
-
-router.post(["/welcome/metas-mensuales", "/api/welcome/metas-mensuales"], async (req: Request, res: Response) => {
-  try {
-    await ensureWelcomeTables();
-    const { periodo, filas, usuarioNombre, usuarioEmail, usuarioRol } = req.body;
-    const cleanPeriodo = String(periodo || "").replace(/[^0-9]/g, "").slice(0, 6);
-    if (!cleanPeriodo || !Array.isArray(filas)) {
-      return res.status(400).json({ error: "Periodo y filas son obligatorios" });
-    }
-
-    await pool.request().query(`
-      IF COL_LENGTH('[dm_productividad].[dbo].[FctMensual]', 'CrecimientoMeta') IS NULL
-        ALTER TABLE [dm_productividad].[dbo].[FctMensual] ADD [CrecimientoMeta] FLOAT NULL;
-    `);
-
-    const transaction = new sql.Transaction(pool);
-    await transaction.begin();
-
-    try {
-      await new sql.Request(transaction)
-        .input("periodo", sql.VarChar(6), cleanPeriodo)
-        .query(`DELETE FROM [dm_productividad].[dbo].[FctMensual] WHERE [Periodo] = @periodo`);
-
-      let totalOpBase = 0;
-      let totalOpAjus = 0;
-      let totalMontoAjus = 0;
-
-      for (const row of filas) {
-        const opMeta = Number(row.colocacionNumMeta || 0);
-        const opAjus = Number(row.colocacionNumMetaAjus ?? opMeta);
-        const montoMeta = Number(row.colocacionMontoMeta || 0);
-        const montoAjus = Number(row.colocacionMontoMetaAjus ?? montoMeta);
-        const asesMeta = Number(row.numeroAsesores || 0);
-        const asesAjus = Number(row.numeroAsesoresAjus ?? asesMeta);
-        const crecMeta = Number(row.crecimientoMeta ?? row.crecimientoMetaAjus ?? 0);
-        const crecAjus = Number(row.crecimientoMetaAjus ?? crecMeta);
-        const idAgeInt = parseInt(resolveAgencyCode(row.idAgencia || row.agencia) || "1", 10);
-
-        totalOpBase += opMeta;
-        totalOpAjus += opAjus;
-        totalMontoAjus += montoAjus;
-
-        await new sql.Request(transaction)
-          .input("periodo", sql.VarChar(6), cleanPeriodo)
-          .input("idAge", sql.Int, idAgeInt)
-          .input("opMeta", sql.Int, opMeta)
-          .input("opAjus", sql.Int, opAjus)
-          .input("montoMeta", sql.Float, montoMeta)
-          .input("montoAjus", sql.Float, montoAjus)
-          .input("asesores", sql.Int, asesMeta)
-          .input("asesoresAjus", sql.Int, asesAjus)
-          .input("crecMeta", sql.Float, crecMeta)
-          .input("crecAjus", sql.Float, crecAjus)
-          .query(`
-            INSERT INTO [dm_productividad].[dbo].[FctMensual]
-              ([Periodo], [IdSAgencia], [ColocacionNumMeta], [ColocacionNumMetaAjus], [ColocacionMontoMeta], [ColocacionMontoMetaAjus], [NumeroAsesores], [NumeroAsesoresAjus], [CrecimientoMeta], [CrecimientoMetaAjus])
-            VALUES
-              (@periodo, @idAge, @opMeta, @opAjus, @montoMeta, @montoAjus, @asesores, @asesoresAjus, @crecMeta, @crecAjus)
-          `);
-      }
-
-      const diffOp = totalOpAjus - totalOpBase;
-      const diffSign = diffOp >= 0 ? `+${diffOp}` : `${diffOp}`;
-      const resumen = `Actualizó metas del periodo ${cleanPeriodo} (${filas.length} agencias · Meta Op Base: ${totalOpBase} | Ajustada: ${totalOpAjus} [${diffSign} op.] · Monto Ajustado: S/ ${totalMontoAjus.toLocaleString("es-PE")})`;
-
-      await new sql.Request(transaction)
-        .input("periodo", sql.VarChar(6), cleanPeriodo)
-        .input("nombre", sql.VarChar(150), String(usuarioNombre || "Super Admin").slice(0, 150))
-        .input("email", sql.VarChar(150), String(usuarioEmail || "").slice(0, 150))
-        .input("rol", sql.VarChar(60), String(usuarioRol || "SUPER_ADMIN").slice(0, 60))
-        .input("resumen", sql.NVarChar(sql.MAX), resumen)
-        .query(`
-          INSERT INTO [DWH_Gestion_Cartera].[dbo].[auditoria_metas_mensuales]
-            ([Periodo], [Usuario_Nombre], [Usuario_Email], [Usuario_Rol], [Resumen_Cambio], [Fecha_Hora])
-          VALUES (@periodo, @nombre, @email, @rol, @resumen, GETDATE());
-
+          BEGIN
+            INSERT INTO [DWH_Gestion_Cartera].[dbo].[fct_metas_diarias_asesor]
+              ([Fecha], [IdSAgencia], [IdSAsesor], [AsesorNombre], [Meta_Op_Dia], [Meta_Monto_Dia], [Fecha_Actualizacion])
+            VALUES (@Hoy, @idAge, @idAsesor, @nombre, @op, @monto, GETDATE());
+          END
           IF EXISTS (SELECT 1 FROM [DWH_Gestion_Cartera].[dbo].[Log_Actualizacion] WHERE [Id] = 1)
             UPDATE [DWH_Gestion_Cartera].[dbo].[Log_Actualizacion] SET [UltimaActualizacion] = GETDATE() WHERE [Id] = 1;
         `);
 
-      await transaction.commit();
-      res.json({ ok: true, message: "Metas mensuales guardadas y registradas en historial." });
-    } catch (err) {
-      await transaction.rollback();
-      throw err;
+      res.json({ ok: true, message: "Meta registrada con éxito." });
+    } catch (error) {
+      console.error("Error guardando meta diaria de asesor:", error);
+      res.status(500).json({ error: "Error guardando meta diaria del analista" });
     }
-  } catch (error) {
-    console.error("Error guardando metas mensuales:", error);
-    res.status(500).json({ error: "Error guardando metas mensuales" });
   }
-});
+);
 
-router.post(["/welcome/administradores", "/api/welcome/administradores"], async (req: Request, res: Response) => {
-  try {
-    await ensureWelcomeTables();
-    const { periodo, filas } = req.body;
-    const cleanPeriodo = String(periodo || "").replace(/[^0-9]/g, "").slice(0, 6);
-    if (!cleanPeriodo || !Array.isArray(filas)) {
-      return res.status(400).json({ error: "Periodo y filas son requeridos" });
-    }
-
-    const transaction = new sql.Transaction(pool);
-    await transaction.begin();
-
+router.post(
+  ["/welcome/metas-mensuales", "/api/welcome/metas-mensuales"],
+  requireAuth,
+  requireScope("GLOBAL"),
+  async (req: Request, res: Response) => {
     try {
-      await new sql.Request(transaction)
-        .input("periodo", sql.VarChar(6), cleanPeriodo)
-        .query(`DELETE FROM [DWH_Gestion_Cartera].[dbo].[dim_administrador] WHERE [Periodo] = @periodo`);
-
-      for (const r of filas) {
-        const idAge = (resolveAgencyCode(r.idAgencia || r.agencia) || "01").slice(0, 2);
-        await new sql.Request(transaction)
-          .input("periodo", sql.VarChar(6), cleanPeriodo)
-          .input("idAge", sql.Char(2), idAge)
-          .input("nombre", sql.NVarChar(100), String(r.nombre || "").trim().slice(0, 100))
-          .input("celular", sql.VarChar(30), String(r.celular || "").trim().slice(0, 30))
-          .input("correoPers", sql.VarChar(120), String(r.correoPersonal || "").trim().slice(0, 120))
-          .input("correoCorp", sql.VarChar(120), String(r.correoCorporativo || "").trim().slice(0, 120))
-          .query(`
-            INSERT INTO [DWH_Gestion_Cartera].[dbo].[dim_administrador]
-              ([Periodo], [IdSAgencia], [Nombre], [Celular], [CorreoPersonal], [CorreoCorporativo])
-            VALUES (@periodo, @idAge, @nombre, @celular, @correoPers, @correoCorp);
-          `);
+      await ensureWelcomeTables();
+      const { periodo, filas, usuarioNombre, usuarioEmail, usuarioRol } = req.body;
+      const cleanPeriodo = String(periodo || "").replace(/[^0-9]/g, "").slice(0, 6);
+      if (!cleanPeriodo || !Array.isArray(filas)) {
+        return res.status(400).json({ error: "Periodo y filas son obligatorios" });
       }
 
-      await new sql.Request(transaction).query(`
-        IF EXISTS (SELECT 1 FROM [DWH_Gestion_Cartera].[dbo].[Log_Actualizacion] WHERE [Id] = 1)
-          UPDATE [DWH_Gestion_Cartera].[dbo].[Log_Actualizacion] SET [UltimaActualizacion] = GETDATE() WHERE [Id] = 1;
+      const actorNombre = req.authUser?.razon || req.authUser?.email || usuarioNombre || "Super Admin";
+      const actorEmail = req.authUser?.email || usuarioEmail || "";
+      const actorRol = req.authUser?.role || usuarioRol || "SUPER_ADMIN";
+
+      await pool.request().query(`
+        IF COL_LENGTH('[dm_productividad].[dbo].[FctMensual]', 'CrecimientoMeta') IS NULL
+          ALTER TABLE [dm_productividad].[dbo].[FctMensual] ADD [CrecimientoMeta] FLOAT NULL;
       `);
 
-      await transaction.commit();
-      res.json({ ok: true, message: "Directorio de Administradores actualizado." });
-    } catch (err) {
-      await transaction.rollback();
-      throw err;
+      const transaction = new sql.Transaction(pool);
+      await transaction.begin();
+
+      try {
+        await new sql.Request(transaction)
+          .input("periodo", sql.VarChar(6), cleanPeriodo)
+          .query(`DELETE FROM [dm_productividad].[dbo].[FctMensual] WHERE [Periodo] = @periodo`);
+
+        let totalOpBase = 0;
+        let totalOpAjus = 0;
+        let totalMontoAjus = 0;
+
+        for (const row of filas) {
+          const opMeta = Number(row.colocacionNumMeta || 0);
+          const opAjus = Number(row.colocacionNumMetaAjus ?? opMeta);
+          const montoMeta = Number(row.colocacionMontoMeta || 0);
+          const montoAjus = Number(row.colocacionMontoMetaAjus ?? montoMeta);
+          const asesMeta = Number(row.numeroAsesores || 0);
+          const asesAjus = Number(row.numeroAsesoresAjus ?? asesMeta);
+          const crecMeta = Number(row.crecimientoMeta ?? row.crecimientoMetaAjus ?? 0);
+          const crecAjus = Number(row.crecimientoMetaAjus ?? crecMeta);
+          const idAgeInt = parseInt(resolveAgencyCode(row.idAgencia || row.agencia) || "1", 10);
+
+          totalOpBase += opMeta;
+          totalOpAjus += opAjus;
+          totalMontoAjus += montoAjus;
+
+          await new sql.Request(transaction)
+            .input("periodo", sql.VarChar(6), cleanPeriodo)
+            .input("idAge", sql.Int, idAgeInt)
+            .input("opMeta", sql.Int, opMeta)
+            .input("opAjus", sql.Int, opAjus)
+            .input("montoMeta", sql.Float, montoMeta)
+            .input("montoAjus", sql.Float, montoAjus)
+            .input("asesores", sql.Int, asesMeta)
+            .input("asesoresAjus", sql.Int, asesAjus)
+            .input("crecMeta", sql.Float, crecMeta)
+            .input("crecAjus", sql.Float, crecAjus)
+            .query(`
+              INSERT INTO [dm_productividad].[dbo].[FctMensual]
+                ([Periodo], [IdSAgencia], [ColocacionNumMeta], [ColocacionNumMetaAjus], [ColocacionMontoMeta], [ColocacionMontoMetaAjus], [NumeroAsesores], [NumeroAsesoresAjus], [CrecimientoMeta], [CrecimientoMetaAjus])
+              VALUES
+                (@periodo, @idAge, @opMeta, @opAjus, @montoMeta, @montoAjus, @asesores, @asesoresAjus, @crecMeta, @crecAjus)
+            `);
+        }
+
+        const diffOp = totalOpAjus - totalOpBase;
+        const diffSign = diffOp >= 0 ? `+${diffOp}` : `${diffOp}`;
+        const resumen = `Actualizó metas del periodo ${cleanPeriodo} (${filas.length} agencias · Meta Op Base: ${totalOpBase} | Ajustada: ${totalOpAjus} [${diffSign} op.] · Monto Ajustado: S/ ${totalMontoAjus.toLocaleString("es-PE")})`;
+
+        await new sql.Request(transaction)
+          .input("periodo", sql.VarChar(6), cleanPeriodo)
+          .input("nombre", sql.VarChar(150), String(actorNombre).slice(0, 150))
+          .input("email", sql.VarChar(150), String(actorEmail).slice(0, 150))
+          .input("rol", sql.VarChar(60), String(actorRol).slice(0, 60))
+          .input("resumen", sql.NVarChar(sql.MAX), resumen)
+          .query(`
+            INSERT INTO [DWH_Gestion_Cartera].[dbo].[auditoria_metas_mensuales]
+              ([Periodo], [Usuario_Nombre], [Usuario_Email], [Usuario_Rol], [Resumen_Cambio], [Fecha_Hora])
+            VALUES (@periodo, @nombre, @email, @rol, @resumen, GETDATE());
+
+            IF EXISTS (SELECT 1 FROM [DWH_Gestion_Cartera].[dbo].[Log_Actualizacion] WHERE [Id] = 1)
+              UPDATE [DWH_Gestion_Cartera].[dbo].[Log_Actualizacion] SET [UltimaActualizacion] = GETDATE() WHERE [Id] = 1;
+          `);
+
+        await transaction.commit();
+        res.json({ ok: true, message: "Metas mensuales guardadas y registradas en historial." });
+      } catch (err) {
+        await transaction.rollback();
+        throw err;
+      }
+    } catch (error) {
+      console.error("Error guardando metas mensuales:", error);
+      res.status(500).json({ error: "Error guardando metas mensuales" });
     }
-  } catch (error) {
-    console.error("Error guardando administradores:", error);
-    res.status(500).json({ error: "Error al guardar administradores" });
   }
-});
+);
 
-router.post(["/welcome/compromiso-mora", "/api/welcome/compromiso-mora"], async (req: Request, res: Response) => {
-  try {
-    await ensureWelcomeTables();
-    const { pagare, compromiso, fechaPromesa, usuarioNombre, usuarioRol } = req.body;
-    if (!pagare) {
-      return res.status(400).json({ error: "El pagaré es obligatorio" });
+router.post(
+  ["/welcome/administradores", "/api/welcome/administradores"],
+  requireAuth,
+  requireScope("GLOBAL"),
+  async (req: Request, res: Response) => {
+    try {
+      await ensureWelcomeTables();
+      const { periodo, filas } = req.body;
+      const cleanPeriodo = String(periodo || "").replace(/[^0-9]/g, "").slice(0, 6);
+      if (!cleanPeriodo || !Array.isArray(filas)) {
+        return res.status(400).json({ error: "Periodo y filas son requeridos" });
+      }
+
+      const transaction = new sql.Transaction(pool);
+      await transaction.begin();
+
+      try {
+        await new sql.Request(transaction)
+          .input("periodo", sql.VarChar(6), cleanPeriodo)
+          .query(`DELETE FROM [DWH_Gestion_Cartera].[dbo].[dim_administrador] WHERE [Periodo] = @periodo`);
+
+        for (const r of filas) {
+          const idAge = (resolveAgencyCode(r.idAgencia || r.agencia) || "01").slice(0, 2);
+          await new sql.Request(transaction)
+            .input("periodo", sql.VarChar(6), cleanPeriodo)
+            .input("idAge", sql.Char(2), idAge)
+            .input("nombre", sql.NVarChar(100), String(r.nombre || "").trim().slice(0, 100))
+            .input("celular", sql.VarChar(30), String(r.celular || "").trim().slice(0, 30))
+            .input("correoPers", sql.VarChar(120), String(r.correoPersonal || "").trim().slice(0, 120))
+            .input("correoCorp", sql.VarChar(120), String(r.correoCorporativo || "").trim().slice(0, 120))
+            .query(`
+              INSERT INTO [DWH_Gestion_Cartera].[dbo].[dim_administrador]
+                ([Periodo], [IdSAgencia], [Nombre], [Celular], [CorreoPersonal], [CorreoCorporativo])
+              VALUES (@periodo, @idAge, @nombre, @celular, @correoPers, @correoCorp);
+            `);
+        }
+
+        await new sql.Request(transaction).query(`
+          IF EXISTS (SELECT 1 FROM [DWH_Gestion_Cartera].[dbo].[Log_Actualizacion] WHERE [Id] = 1)
+            UPDATE [DWH_Gestion_Cartera].[dbo].[Log_Actualizacion] SET [UltimaActualizacion] = GETDATE() WHERE [Id] = 1;
+        `);
+
+        await transaction.commit();
+        res.json({ ok: true, message: "Directorio de Administradores actualizado." });
+      } catch (err) {
+        await transaction.rollback();
+        throw err;
+      }
+    } catch (error) {
+      console.error("Error guardando administradores:", error);
+      res.status(500).json({ error: "Error al guardar administradores" });
     }
+  }
+);
 
-    const pagareClean = String(pagare).trim().slice(0, 40);
-    const compText = String(compromiso || "").trim().slice(0, 500);
-    const fechaProm = fechaPromesa && String(fechaPromesa).trim() !== "" ? String(fechaPromesa).trim() : null;
-    const autor = String(usuarioNombre || "Usuario").trim().slice(0, 150);
-    const rol = String(usuarioRol || "ANALISTA").trim().slice(0, 60);
+router.post(
+  ["/welcome/compromiso-mora", "/api/welcome/compromiso-mora"],
+  requireAuth,
+  requireScope("GLOBAL", "AGENCIA", "ASESOR"),
+  async (req: Request, res: Response) => {
+    try {
+      await ensureWelcomeTables();
+      const { pagare, compromiso, fechaPromesa, usuarioNombre, usuarioRol } = req.body;
+      if (!pagare) {
+        return res.status(400).json({ error: "El pagaré es obligatorio" });
+      }
 
-    await pool.request()
-      .input("pagare", sql.VarChar(40), pagareClean)
-      .input("compromiso", sql.NVarChar(500), compText)
-      .input("fechaPromesa", sql.Date, fechaProm)
-      .input("autor", sql.VarChar(150), autor)
-      .input("rol", sql.VarChar(60), rol)
-      .query(`
-        IF EXISTS (SELECT 1 FROM [DWH_Gestion_Cartera].[dbo].[fct_compromisos_mora_web] WHERE [Pagare] = @pagare)
-        BEGIN
-          UPDATE [DWH_Gestion_Cartera].[dbo].[fct_compromisos_mora_web]
+      const pagareClean = String(pagare).trim().slice(0, 40);
+      const compText = String(compromiso || "").trim().slice(0, 500);
+      const fechaProm =
+        fechaPromesa && String(fechaPromesa).trim() !== ""
+          ? String(fechaPromesa).trim()
+          : null;
+      const autor = String(
+        req.authUser?.razon || req.authUser?.email || usuarioNombre || "Usuario"
+      )
+        .trim()
+        .slice(0, 150);
+
+      // Conserva el texto de rol que usa MoraPotencialTab para etiquetar Admin vs Analista
+      const rolVerificado =
+        req.authUser?.scope === "GLOBAL"
+          ? "GERENCIA / SUPER ADMIN"
+          : req.authUser?.scope === "AGENCIA"
+          ? "ADMINISTRADOR DE AGENCIA"
+          : req.authUser?.scope === "ASESOR"
+          ? "ANALISTA DE CRÉDITOS"
+          : String(usuarioRol || "ANALISTA");
+      const rol = rolVerificado.trim().slice(0, 60);
+
+      await pool
+        .request()
+        .input("pagare", sql.VarChar(40), pagareClean)
+        .input("compromiso", sql.NVarChar(500), compText)
+        .input("fechaPromesa", sql.Date, fechaProm)
+        .input("autor", sql.VarChar(150), autor)
+        .input("rol", sql.VarChar(60), rol)
+        .query(`
+          IF EXISTS (SELECT 1 FROM [DWH_Gestion_Cartera].[dbo].[fct_compromisos_mora_web] WHERE [Pagare] = @pagare)
+          BEGIN
+            UPDATE [DWH_Gestion_Cartera].[dbo].[fct_compromisos_mora_web]
+            SET
+              [Compromiso_Anterior] = [Compromiso_Actual],
+              [Fecha_Promesa_Anterior] = [Fecha_Promesa_Actual],
+              [Autor_Anterior] = [Autor_Actual],
+              [Rol_Anterior] = [Rol_Actual],
+              [Fecha_Anterior] = [Fecha_Actualizacion],
+              [Compromiso_Actual] = @compromiso,
+              [Fecha_Promesa_Actual] = @fechaPromesa,
+              [Autor_Actual] = @autor,
+              [Rol_Actual] = @rol,
+              [Fecha_Actualizacion] = GETDATE()
+            WHERE [Pagare] = @pagare;
+          END
+          ELSE
+          BEGIN
+            DECLARE @CompPrevio NVARCHAR(500) = (
+              SELECT TOP 1 [Compromiso]
+              FROM [DWH_Gestion_Cartera].[dbo].[fct_riesgo_integral] WITH (NOLOCK)
+              WHERE RTRIM(LTRIM([Pagare])) = @pagare AND [Compromiso] IS NOT NULL AND LTRIM(RTRIM([Compromiso])) <> ''
+              ORDER BY [Fecha_Foto] DESC
+            );
+            DECLARE @FechaPrevia DATE = (
+              SELECT TOP 1 [Fecha_Promesa]
+              FROM [DWH_Gestion_Cartera].[dbo].[fct_riesgo_integral] WITH (NOLOCK)
+              WHERE RTRIM(LTRIM([Pagare])) = @pagare AND [Compromiso] IS NOT NULL AND LTRIM(RTRIM([Compromiso])) <> ''
+              ORDER BY [Fecha_Foto] DESC
+            );
+
+            INSERT INTO [DWH_Gestion_Cartera].[dbo].[fct_compromisos_mora_web]
+              ([Pagare], [Compromiso_Actual], [Fecha_Promesa_Actual], [Autor_Actual], [Rol_Actual], [Fecha_Actualizacion],
+               [Compromiso_Anterior], [Fecha_Promesa_Anterior], [Autor_Anterior], [Rol_Anterior], [Fecha_Anterior])
+            VALUES
+              (@pagare, @compromiso, @fechaPromesa, @autor, @rol, GETDATE(),
+               @CompPrevio, @FechaPrevia, CASE WHEN @CompPrevio IS NOT NULL THEN 'Registro Previo' ELSE NULL END, CASE WHEN @CompPrevio IS NOT NULL THEN 'ANALISTA' ELSE NULL END, CASE WHEN @CompPrevio IS NOT NULL THEN GETDATE() ELSE NULL END);
+          END
+
+          INSERT INTO [DWH_Gestion_Cartera].[dbo].[fct_compromisos_mora_historial]
+            ([Pagare], [Compromiso], [Fecha_Promesa], [Autor_Nombre], [Autor_Rol], [Fecha_Registro])
+          VALUES (@pagare, @compromiso, @fechaPromesa, @autor, @rol, GETDATE());
+
+          UPDATE [DWH_Gestion_Cartera].[dbo].[fct_riesgo_integral]
           SET
-            [Compromiso_Anterior] = [Compromiso_Actual],
-            [Fecha_Promesa_Anterior] = [Fecha_Promesa_Actual],
-            [Autor_Anterior] = [Autor_Actual],
-            [Rol_Anterior] = [Rol_Actual],
-            [Fecha_Anterior] = [Fecha_Actualizacion],
-            [Compromiso_Actual] = @compromiso,
-            [Fecha_Promesa_Actual] = @fechaPromesa,
-            [Autor_Actual] = @autor,
-            [Rol_Actual] = @rol,
-            [Fecha_Actualizacion] = GETDATE()
-          WHERE [Pagare] = @pagare;
-        END
-        ELSE
-        BEGIN
-          DECLARE @CompPrevio NVARCHAR(500) = (
-            SELECT TOP 1 [Compromiso]
-            FROM [DWH_Gestion_Cartera].[dbo].[fct_riesgo_integral] WITH (NOLOCK)
-            WHERE RTRIM(LTRIM([Pagare])) = @pagare AND [Compromiso] IS NOT NULL AND LTRIM(RTRIM([Compromiso])) <> ''
-            ORDER BY [Fecha_Foto] DESC
-          );
-          DECLARE @FechaPrevia DATE = (
-            SELECT TOP 1 [Fecha_Promesa]
-            FROM [DWH_Gestion_Cartera].[dbo].[fct_riesgo_integral] WITH (NOLOCK)
-            WHERE RTRIM(LTRIM([Pagare])) = @pagare AND [Compromiso] IS NOT NULL AND LTRIM(RTRIM([Compromiso])) <> ''
-            ORDER BY [Fecha_Foto] DESC
-          );
+            [Compromiso] = @compromiso,
+            [Fecha_Promesa] = @fechaPromesa
+          WHERE RTRIM(LTRIM([Pagare])) = @pagare
+            AND [Fecha_Foto] = (SELECT MAX([Fecha_Foto]) FROM [DWH_Gestion_Cartera].[dbo].[fct_riesgo_integral]);
 
-          INSERT INTO [DWH_Gestion_Cartera].[dbo].[fct_compromisos_mora_web]
-            ([Pagare], [Compromiso_Actual], [Fecha_Promesa_Actual], [Autor_Actual], [Rol_Actual], [Fecha_Actualizacion],
-             [Compromiso_Anterior], [Fecha_Promesa_Anterior], [Autor_Anterior], [Rol_Anterior], [Fecha_Anterior])
-          VALUES
-            (@pagare, @compromiso, @fechaPromesa, @autor, @rol, GETDATE(),
-             @CompPrevio, @FechaPrevia, CASE WHEN @CompPrevio IS NOT NULL THEN 'Registro Previo' ELSE NULL END, CASE WHEN @CompPrevio IS NOT NULL THEN 'ANALISTA' ELSE NULL END, CASE WHEN @CompPrevio IS NOT NULL THEN GETDATE() ELSE NULL END);
-        END
+          IF EXISTS (SELECT 1 FROM [DWH_Gestion_Cartera].[dbo].[Log_Actualizacion] WHERE [Id] = 4)
+            UPDATE [DWH_Gestion_Cartera].[dbo].[Log_Actualizacion] SET [UltimaActualizacion] = GETDATE() WHERE [Id] IN (1, 4);
+        `);
 
-        INSERT INTO [DWH_Gestion_Cartera].[dbo].[fct_compromisos_mora_historial]
-          ([Pagare], [Compromiso], [Fecha_Promesa], [Autor_Nombre], [Autor_Rol], [Fecha_Registro])
-        VALUES (@pagare, @compromiso, @fechaPromesa, @autor, @rol, GETDATE());
-
-        UPDATE [DWH_Gestion_Cartera].[dbo].[fct_riesgo_integral]
-        SET
-          [Compromiso] = @compromiso,
-          [Fecha_Promesa] = @fechaPromesa
-        WHERE RTRIM(LTRIM([Pagare])) = @pagare
-          AND [Fecha_Foto] = (SELECT MAX([Fecha_Foto]) FROM [DWH_Gestion_Cartera].[dbo].[fct_riesgo_integral]);
-
-        IF EXISTS (SELECT 1 FROM [DWH_Gestion_Cartera].[dbo].[Log_Actualizacion] WHERE [Id] = 4)
-          UPDATE [DWH_Gestion_Cartera].[dbo].[Log_Actualizacion] SET [UltimaActualizacion] = GETDATE() WHERE [Id] IN (1, 4);
-      `);
-
-    res.json({ ok: true, message: "Compromiso guardado con éxito." });
-  } catch (error) {
-    console.error("Error guardando compromiso de mora:", error);
-    res.status(500).json({ error: "Error al guardar el compromiso de pago" });
+      res.json({ ok: true, message: "Compromiso guardado con éxito." });
+    } catch (error) {
+      console.error("Error guardando compromiso de mora:", error);
+      res.status(500).json({ error: "Error al guardar el compromiso de pago" });
+    }
   }
-});
+);
 
 const DEFAULT_SYSTEM_CONFIG = {
   daemon: {
@@ -1153,22 +1238,63 @@ const DEFAULT_SYSTEM_CONFIG = {
   permisos: {
     GLOBAL: {
       scope: "GLOBAL",
-      welcomeTabs: ["vivo", "metas_diarias", "metas_mensuales", "administradores", "mora", "cancelados", "avance", "config_sistema"],
-      biViews: ["gerencia", "balance", "reporte", "plazoFijo", "moraProducto", "supervision", "agencia", "traspasosRecuperacion", "asesores", "colocaciones", "diaria", "mora", "evolucion", "cancelados", "avance", "ranking"],
+      welcomeTabs: [
+        "vivo",
+        "metas_diarias",
+        "metas_mensuales",
+        "administradores",
+        "bonos",
+        "admin_bonos",
+        "mora",
+        "cancelados",
+        "avance",
+        "config_sistema",
+      ],
+      biViews: [
+        "gerencia",
+        "balance",
+        "reporte",
+        "plazoFijo",
+        "moraProducto",
+        "supervision",
+        "agencia",
+        "traspasosRecuperacion",
+        "asesores",
+        "colocaciones",
+        "diaria",
+        "mora",
+        "evolucion",
+        "cancelados",
+        "avance",
+        "ranking",
+      ],
     },
     AGENCIA: {
       scope: "AGENCIA",
-      welcomeTabs: ["vivo", "mora", "cancelados", "avance"],
-      biViews: ["balance", "agencia", "traspasosRecuperacion", "moraProducto", "asesores", "colocaciones", "diaria", "mora", "evolucion", "cancelados", "avance", "ranking"],
+      welcomeTabs: ["vivo", "bonos", "mora", "cancelados", "avance"],
+      biViews: [
+        "balance",
+        "agencia",
+        "traspasosRecuperacion",
+        "moraProducto",
+        "asesores",
+        "colocaciones",
+        "diaria",
+        "mora",
+        "evolucion",
+        "cancelados",
+        "avance",
+        "ranking",
+      ],
     },
     ASESOR: {
       scope: "USUARIO",
-      welcomeTabs: ["mora", "cancelados", "avance"],
+      welcomeTabs: ["bonos", "mora", "cancelados", "avance"],
       biViews: ["asesores", "colocaciones", "diaria", "mora", "cancelados", "avance", "ranking"],
     },
     RECUPERADOR: {
       scope: "USUARIO",
-      welcomeTabs: ["mora", "cancelados", "avance"],
+      welcomeTabs: ["bonos", "mora", "cancelados", "avance"],
       biViews: ["agencia", "traspasosRecuperacion", "moraProducto", "mora", "cancelados", "avance"],
     },
   },
@@ -1218,38 +1344,47 @@ router.get(["/welcome/config-sistema", "/api/welcome/config-sistema"], async (_r
   }
 });
 
-router.post(["/welcome/config-sistema", "/api/welcome/config-sistema"], async (req: Request, res: Response) => {
-  try {
-    await ensureWelcomeTables();
-    const { config, usuarioNombre, usuarioRol } = req.body;
-    if (!config) {
-      return res.status(400).json({ error: "El objeto config es requerido" });
+router.post(
+  ["/welcome/config-sistema", "/api/welcome/config-sistema"],
+  requireAuth,
+  requireScope("GLOBAL"),
+  async (req: Request, res: Response) => {
+    try {
+      await ensureWelcomeTables();
+      const { config, usuarioNombre, usuarioRol } = req.body;
+      if (!config) {
+        return res.status(400).json({ error: "El objeto config es requerido" });
+      }
+
+      const actorNombre = req.authUser?.razon || req.authUser?.email || usuarioNombre || "Super Admin";
+      const actorRol = req.authUser?.role || usuarioRol || "SUPER_ADMIN";
+
+      const jsonStr = JSON.stringify(config);
+      await pool
+        .request()
+        .input("json", sql.NVarChar(sql.MAX), jsonStr)
+        .input("autor", sql.VarChar(150), String(actorNombre).slice(0, 150))
+        .input("rol", sql.VarChar(60), String(actorRol).slice(0, 60))
+        .query(`
+          IF EXISTS (SELECT 1 FROM [DWH_Gestion_Cartera].[dbo].[cfg_sistema_control] WHERE [Id] = 1)
+            UPDATE [DWH_Gestion_Cartera].[dbo].[cfg_sistema_control]
+            SET [Config_Json] = @json,
+                [Actualizado_Por] = @autor,
+                [Usuario_Rol] = @rol,
+                [Fecha_Actualizacion] = GETDATE()
+            WHERE [Id] = 1;
+          ELSE
+            INSERT INTO [DWH_Gestion_Cartera].[dbo].[cfg_sistema_control]
+              ([Id], [Config_Json], [Actualizado_Por], [Usuario_Rol], [Fecha_Actualizacion])
+            VALUES (1, @json, @autor, @rol, GETDATE());
+        `);
+
+      res.json({ ok: true, message: "Configuración de horarios y accesos guardada en SQL Server." });
+    } catch (error) {
+      console.error("Error guardando config-sistema:", error);
+      res.status(500).json({ error: "No se pudo guardar la configuración del sistema" });
     }
-
-    const jsonStr = JSON.stringify(config);
-    await pool.request()
-      .input("json", sql.NVarChar(sql.MAX), jsonStr)
-      .input("autor", sql.VarChar(150), String(usuarioNombre || "Super Admin").slice(0, 150))
-      .input("rol", sql.VarChar(60), String(usuarioRol || "SUPER_ADMIN").slice(0, 60))
-      .query(`
-        IF EXISTS (SELECT 1 FROM [DWH_Gestion_Cartera].[dbo].[cfg_sistema_control] WHERE [Id] = 1)
-          UPDATE [DWH_Gestion_Cartera].[dbo].[cfg_sistema_control]
-          SET [Config_Json] = @json,
-              [Actualizado_Por] = @autor,
-              [Usuario_Rol] = @rol,
-              [Fecha_Actualizacion] = GETDATE()
-          WHERE [Id] = 1;
-        ELSE
-          INSERT INTO [DWH_Gestion_Cartera].[dbo].[cfg_sistema_control]
-            ([Id], [Config_Json], [Actualizado_Por], [Usuario_Rol], [Fecha_Actualizacion])
-          VALUES (1, @json, @autor, @rol, GETDATE());
-      `);
-
-    res.json({ ok: true, message: "Configuración de horarios y accesos guardada en SQL Server." });
-  } catch (error) {
-    console.error("Error guardando config-sistema:", error);
-    res.status(500).json({ error: "No se pudo guardar la configuración del sistema" });
   }
-});
+);
 
 export default router;

@@ -1,7 +1,8 @@
-// src/routes/balanceGerencial.ts
+// D:\Proyectos\power-bi-web_backend\src\routes\balanceGerencial.ts
 import { Router, Request, Response } from "express";
 import sql from "mssql";
 import { pool } from "../lib/db";
+import { requireAuth, requireScope } from "../middlewares/auth";
 
 const router = Router();
 
@@ -1075,7 +1076,6 @@ router.get(
         porTipoPrestamo,
         bancosManual: bancosRows,
         evolutivo: serieEvolutivaFinal,
-        
       });
     } catch (error) {
       console.error("Error en /api/balance-gerencial:", error);
@@ -1089,6 +1089,8 @@ router.get(
 // ============================================================================
 router.post(
   ["/balance-gerencial/bancos", "/api/balance-gerencial/bancos"],
+  requireAuth,
+  requireScope("GLOBAL"),
   async (req: Request, res: Response) => {
     try {
       const {
@@ -1104,6 +1106,7 @@ router.post(
 
       const fechaFinal = fechaCorte || new Date().toISOString().split("T")[0];
       const periodoFinal = periodo || fechaFinal.replace(/-/g, "").slice(0, 6);
+      const usuarioFinal = req.authUser?.razon || req.authUser?.email || usuarioRegistro || "Gerencia";
 
       const request = pool.request();
       request.input("periodo", sql.VarChar(6), String(periodoFinal).trim());
@@ -1113,7 +1116,7 @@ router.post(
       request.input("saldo", sql.Decimal(18, 2), Number(saldoBanco || 0));
       request.input("tea", sql.Decimal(10, 4), Number(teaPasivaBanco || 0));
       request.input("obs", sql.NVarChar(300), String(observacion || "").trim());
-      request.input("usuario", sql.VarChar(150), String(usuarioRegistro || "Gerencia").trim());
+      request.input("usuario", sql.VarChar(150), String(usuarioFinal).trim().slice(0, 150));
 
       await request.query(`
         INSERT INTO [DWH_Gestion_Cartera].[dbo].[fct_gerencia_bancos_manual]
@@ -1138,9 +1141,15 @@ router.post(
 // ============================================================================
 router.delete(
   ["/balance-gerencial/bancos/:id", "/api/balance-gerencial/bancos/:id"],
+  requireAuth,
+  requireScope("GLOBAL"),
   async (req: Request, res: Response) => {
     try {
       const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ error: "ID de registro inválido" });
+      }
+
       const request = pool.request();
       request.input("id", sql.Int, id);
       await request.query(`

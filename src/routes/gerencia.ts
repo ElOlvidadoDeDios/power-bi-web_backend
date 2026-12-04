@@ -86,7 +86,7 @@ router.get(["/indicadores-gerencia/:periodo", "/api/indicadores-gerencia/:period
             ISNULL(MF.MetaMontoBase, 0) AS amountTargetBase, 
             ISNULL(MF.MetaMonto, 0) AS amountTarget,
             (ISNULL(F.Desembolsos, 0) - ISNULL(F.Repagos, 0)) AS crecimientoBruto,
-            ((ISNULL(F.Desembolsos, 0) - ISNULL(F.Repagos, 0)) - ISNULL(S.Mora150, 0)) AS crecimientoNeto150,
+            ((ISNULL(F.Desembolsos, 0) - ISNULL(F.Repagos, 0)) - CASE WHEN @periodo >= '202612' THEN ISNULL(S.MoraDeficiente, 0) ELSE ISNULL(S.Mora150, 0) END) AS crecimientoNeto150,
             CASE WHEN ISNULL(F.NroOper, 0) > 0 THEN (ISNULL(S.Varios, 0) / CAST(F.NroOper AS FLOAT)) / 5.0 ELSE 0 END AS duration,
             ISNULL(S.MoraCPP, 0) AS moraCPP_soles, 
             ISNULL(S.MoraDeficiente, 0) AS moraDeficiente_soles,
