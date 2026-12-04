@@ -92154,17 +92154,15 @@ router17.post(
       const actorNombre = req.authUser?.razon || req.authUser?.email || usuarioNombre || "Super Admin";
       const actorEmail = req.authUser?.email || usuarioEmail || "";
       const actorRol = req.authUser?.role || usuarioRol || "SUPER_ADMIN";
-      await pool.request().query(`
-        IF COL_LENGTH('[dm_productividad].[dbo].[FctMensual]', 'CrecimientoMeta') IS NULL
-          ALTER TABLE [dm_productividad].[dbo].[FctMensual] ADD [CrecimientoMeta] FLOAT NULL;
-      `);
       const transaction = new sql13.Transaction(pool);
       await transaction.begin();
       try {
-        await new sql13.Request(transaction).input("periodo", sql13.VarChar(6), cleanPeriodo).query(`DELETE FROM [dm_productividad].[dbo].[FctMensual] WHERE [Periodo] = @periodo`);
         let totalOpBase = 0;
         let totalOpAjus = 0;
         let totalMontoAjus = 0;
+        let totalCrecAjus = 0;
+        let cantInsertadas = 0;
+        let cantActualizadas = 0;
         for (const row of filas) {
           const opMeta = Number(row.colocacionNumMeta || 0);
           const opAjus = Number(row.colocacionNumMetaAjus ?? opMeta);
@@ -92172,22 +92170,73 @@ router17.post(
           const montoAjus = Number(row.colocacionMontoMetaAjus ?? montoMeta);
           const asesMeta = Number(row.numeroAsesores || 0);
           const asesAjus = Number(row.numeroAsesoresAjus ?? asesMeta);
-          const crecMeta = Number(row.crecimientoMeta ?? row.crecimientoMetaAjus ?? 0);
-          const crecAjus = Number(row.crecimientoMetaAjus ?? crecMeta);
+          const crecAjus = Number(row.crecimientoMetaAjus ?? 0);
           const idAgeInt = parseInt(resolveAgencyCode(row.idAgencia || row.agencia) || "1", 10);
           totalOpBase += opMeta;
           totalOpAjus += opAjus;
           totalMontoAjus += montoAjus;
-          await new sql13.Request(transaction).input("periodo", sql13.VarChar(6), cleanPeriodo).input("idAge", sql13.Int, idAgeInt).input("opMeta", sql13.Int, opMeta).input("opAjus", sql13.Int, opAjus).input("montoMeta", sql13.Float, montoMeta).input("montoAjus", sql13.Float, montoAjus).input("asesores", sql13.Int, asesMeta).input("asesoresAjus", sql13.Int, asesAjus).input("crecMeta", sql13.Float, crecMeta).input("crecAjus", sql13.Float, crecAjus).query(`
-              INSERT INTO [dm_productividad].[dbo].[FctMensual]
-                ([Periodo], [IdSAgencia], [ColocacionNumMeta], [ColocacionNumMetaAjus], [ColocacionMontoMeta], [ColocacionMontoMetaAjus], [NumeroAsesores], [NumeroAsesoresAjus], [CrecimientoMeta], [CrecimientoMetaAjus])
-              VALUES
-                (@periodo, @idAge, @opMeta, @opAjus, @montoMeta, @montoAjus, @asesores, @asesoresAjus, @crecMeta, @crecAjus)
+          totalCrecAjus += crecAjus;
+          const upsertRes = await new sql13.Request(transaction).input("periodo", sql13.VarChar(6), cleanPeriodo).input("idAge", sql13.Int, idAgeInt).input("opMeta", sql13.Int, opMeta).input("opAjus", sql13.Int, opAjus).input("montoMeta", sql13.Float, montoMeta).input("montoAjus", sql13.Float, montoAjus).input("asesores", sql13.Int, asesMeta).input("asesoresAjus", sql13.Int, asesAjus).input("crecAjus", sql13.Float, crecAjus).query(`
+              IF EXISTS (
+                SELECT 1
+                FROM [dm_productividad].[dbo].[FctMensual]
+                WHERE [Periodo] = @periodo
+                  AND TRY_CAST([IdSAgencia] AS INT) = @idAge
+              )
+              BEGIN
+                UPDATE [dm_productividad].[dbo].[FctMensual]
+                SET
+                  [ColocacionNumMeta] = @opMeta,
+                  [ColocacionNumMetaAjus] = @opAjus,
+                  [ColocacionMontoMeta] = @montoMeta,
+                  [ColocacionMontoMetaAjus] = @montoAjus,
+                  [NumeroAsesores] = @asesores,
+                  [NumeroAsesoresAjus] = @asesoresAjus,
+                  [CrecimientoMetaAjus] = @crecAjus
+                WHERE [Periodo] = @periodo
+                  AND TRY_CAST([IdSAgencia] AS INT) = @idAge;
+
+                SELECT 'UPDATE' AS accion;
+              END
+              ELSE
+              BEGIN
+                -- 9 columnas escribibles: [CrecimientoMeta] es columna calculada en SQL Server
+                INSERT INTO [dm_productividad].[dbo].[FctMensual] (
+                  [Periodo],
+                  [IdSAgencia],
+                  [ColocacionNumMeta],
+                  [ColocacionNumMetaAjus],
+                  [ColocacionMontoMeta],
+                  [ColocacionMontoMetaAjus],
+                  [NumeroAsesores],
+                  [NumeroAsesoresAjus],
+                  [CrecimientoMetaAjus]
+                )
+                VALUES (
+                  @periodo,
+                  @idAge,
+                  @opMeta,
+                  @opAjus,
+                  @montoMeta,
+                  @montoAjus,
+                  @asesores,
+                  @asesoresAjus,
+                  @crecAjus
+                );
+
+                SELECT 'INSERT' AS accion;
+              END
             `);
+          if (upsertRes.recordset?.[0]?.accion === "INSERT") {
+            cantInsertadas += 1;
+          } else {
+            cantActualizadas += 1;
+          }
         }
         const diffOp = totalOpAjus - totalOpBase;
         const diffSign = diffOp >= 0 ? `+${diffOp}` : `${diffOp}`;
-        const resumen = `Actualiz\xF3 metas del periodo ${cleanPeriodo} (${filas.length} agencias \xB7 Meta Op Base: ${totalOpBase} | Ajustada: ${totalOpAjus} [${diffSign} op.] \xB7 Monto Ajustado: S/ ${totalMontoAjus.toLocaleString("es-PE")})`;
+        const tipoAccion = cantInsertadas > 0 && cantActualizadas === 0 ? "Carga inicial" : "Actualiz\xF3 metas";
+        const resumen = `${tipoAccion} del periodo ${cleanPeriodo} (${filas.length} agencias \xB7 Meta Op Base: ${totalOpBase} | Ajustada: ${totalOpAjus} [${diffSign} op.] \xB7 Monto Ajustado: S/ ${totalMontoAjus.toLocaleString("es-PE")} \xB7 Crec. Ajustado: S/ ${totalCrecAjus.toLocaleString("es-PE")})`;
         await new sql13.Request(transaction).input("periodo", sql13.VarChar(6), cleanPeriodo).input("nombre", sql13.VarChar(150), String(actorNombre).slice(0, 150)).input("email", sql13.VarChar(150), String(actorEmail).slice(0, 150)).input("rol", sql13.VarChar(60), String(actorRol).slice(0, 60)).input("resumen", sql13.NVarChar(sql13.MAX), resumen).query(`
             INSERT INTO [DWH_Gestion_Cartera].[dbo].[auditoria_metas_mensuales]
               ([Periodo], [Usuario_Nombre], [Usuario_Email], [Usuario_Rol], [Resumen_Cambio], [Fecha_Hora])

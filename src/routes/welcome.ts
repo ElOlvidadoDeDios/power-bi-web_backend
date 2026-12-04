@@ -971,22 +971,16 @@ router.post(
       const actorEmail = req.authUser?.email || usuarioEmail || "";
       const actorRol = req.authUser?.role || usuarioRol || "SUPER_ADMIN";
 
-      await pool.request().query(`
-        IF COL_LENGTH('[dm_productividad].[dbo].[FctMensual]', 'CrecimientoMeta') IS NULL
-          ALTER TABLE [dm_productividad].[dbo].[FctMensual] ADD [CrecimientoMeta] FLOAT NULL;
-      `);
-
       const transaction = new sql.Transaction(pool);
       await transaction.begin();
 
       try {
-        await new sql.Request(transaction)
-          .input("periodo", sql.VarChar(6), cleanPeriodo)
-          .query(`DELETE FROM [dm_productividad].[dbo].[FctMensual] WHERE [Periodo] = @periodo`);
-
         let totalOpBase = 0;
         let totalOpAjus = 0;
         let totalMontoAjus = 0;
+        let totalCrecAjus = 0;
+        let cantInsertadas = 0;
+        let cantActualizadas = 0;
 
         for (const row of filas) {
           const opMeta = Number(row.colocacionNumMeta || 0);
@@ -995,15 +989,16 @@ router.post(
           const montoAjus = Number(row.colocacionMontoMetaAjus ?? montoMeta);
           const asesMeta = Number(row.numeroAsesores || 0);
           const asesAjus = Number(row.numeroAsesoresAjus ?? asesMeta);
-          const crecMeta = Number(row.crecimientoMeta ?? row.crecimientoMetaAjus ?? 0);
-          const crecAjus = Number(row.crecimientoMetaAjus ?? crecMeta);
+          // Se ignora row.crecimientoMeta intencionalmente por regla interna
+          const crecAjus = Number(row.crecimientoMetaAjus ?? 0);
           const idAgeInt = parseInt(resolveAgencyCode(row.idAgencia || row.agencia) || "1", 10);
 
           totalOpBase += opMeta;
           totalOpAjus += opAjus;
           totalMontoAjus += montoAjus;
+          totalCrecAjus += crecAjus;
 
-          await new sql.Request(transaction)
+          const upsertRes = await new sql.Request(transaction)
             .input("periodo", sql.VarChar(6), cleanPeriodo)
             .input("idAge", sql.Int, idAgeInt)
             .input("opMeta", sql.Int, opMeta)
@@ -1012,19 +1007,73 @@ router.post(
             .input("montoAjus", sql.Float, montoAjus)
             .input("asesores", sql.Int, asesMeta)
             .input("asesoresAjus", sql.Int, asesAjus)
-            .input("crecMeta", sql.Float, crecMeta)
             .input("crecAjus", sql.Float, crecAjus)
             .query(`
-              INSERT INTO [dm_productividad].[dbo].[FctMensual]
-                ([Periodo], [IdSAgencia], [ColocacionNumMeta], [ColocacionNumMetaAjus], [ColocacionMontoMeta], [ColocacionMontoMetaAjus], [NumeroAsesores], [NumeroAsesoresAjus], [CrecimientoMeta], [CrecimientoMetaAjus])
-              VALUES
-                (@periodo, @idAge, @opMeta, @opAjus, @montoMeta, @montoAjus, @asesores, @asesoresAjus, @crecMeta, @crecAjus)
+              IF EXISTS (
+                SELECT 1
+                FROM [dm_productividad].[dbo].[FctMensual]
+                WHERE [Periodo] = @periodo
+                  AND TRY_CAST([IdSAgencia] AS INT) = @idAge
+              )
+              BEGIN
+                UPDATE [dm_productividad].[dbo].[FctMensual]
+                SET
+                  [ColocacionNumMeta] = @opMeta,
+                  [ColocacionNumMetaAjus] = @opAjus,
+                  [ColocacionMontoMeta] = @montoMeta,
+                  [ColocacionMontoMetaAjus] = @montoAjus,
+                  [NumeroAsesores] = @asesores,
+                  [NumeroAsesoresAjus] = @asesoresAjus,
+                  [CrecimientoMetaAjus] = @crecAjus
+                WHERE [Periodo] = @periodo
+                  AND TRY_CAST([IdSAgencia] AS INT) = @idAge;
+
+                SELECT 'UPDATE' AS accion;
+              END
+              ELSE
+              BEGIN
+                -- 9 columnas escribibles: [CrecimientoMeta] es columna calculada en SQL Server
+                INSERT INTO [dm_productividad].[dbo].[FctMensual] (
+                  [Periodo],
+                  [IdSAgencia],
+                  [ColocacionNumMeta],
+                  [ColocacionNumMetaAjus],
+                  [ColocacionMontoMeta],
+                  [ColocacionMontoMetaAjus],
+                  [NumeroAsesores],
+                  [NumeroAsesoresAjus],
+                  [CrecimientoMetaAjus]
+                )
+                VALUES (
+                  @periodo,
+                  @idAge,
+                  @opMeta,
+                  @opAjus,
+                  @montoMeta,
+                  @montoAjus,
+                  @asesores,
+                  @asesoresAjus,
+                  @crecAjus
+                );
+
+                SELECT 'INSERT' AS accion;
+              END
             `);
+
+          if (upsertRes.recordset?.[0]?.accion === "INSERT") {
+            cantInsertadas += 1;
+          } else {
+            cantActualizadas += 1;
+          }
         }
 
         const diffOp = totalOpAjus - totalOpBase;
         const diffSign = diffOp >= 0 ? `+${diffOp}` : `${diffOp}`;
-        const resumen = `Actualizó metas del periodo ${cleanPeriodo} (${filas.length} agencias · Meta Op Base: ${totalOpBase} | Ajustada: ${totalOpAjus} [${diffSign} op.] · Monto Ajustado: S/ ${totalMontoAjus.toLocaleString("es-PE")})`;
+        const tipoAccion =
+          cantInsertadas > 0 && cantActualizadas === 0
+            ? "Carga inicial"
+            : "Actualizó metas";
+        const resumen = `${tipoAccion} del periodo ${cleanPeriodo} (${filas.length} agencias · Meta Op Base: ${totalOpBase} | Ajustada: ${totalOpAjus} [${diffSign} op.] · Monto Ajustado: S/ ${totalMontoAjus.toLocaleString("es-PE")} · Crec. Ajustado: S/ ${totalCrecAjus.toLocaleString("es-PE")})`;
 
         await new sql.Request(transaction)
           .input("periodo", sql.VarChar(6), cleanPeriodo)
