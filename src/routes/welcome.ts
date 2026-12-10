@@ -2,7 +2,7 @@
 import { Router, Request, Response } from "express";
 import sql from "mssql";
 import { pool } from "../lib/db";
-import { getCombinedVersionSignature } from "../middlewares/smartCache";
+import { getCombinedVersionSignature, syncAfterWrite } from "../middlewares/smartCache";
 import { AGENCY_NAMES, sqlCaseAgencia, resolveAgencyCode } from "../lib/agencies";
 import { requireAuth, requireScope, isAuthEnforceEnabled } from "../middlewares/auth";
 
@@ -263,7 +263,7 @@ router.get(["/welcome/init", "/api/welcome/init"], async (req: Request, res: Res
             WHERE M.Periodo IN (@periodo, @periodoAnt)
             GROUP BY M.Periodo, RTRIM(LTRIM(M.IdSAsesor))
           ),
-          ResumenPorPeriodo AS (
+ResumenPorPeriodo AS (
             SELECT
               A.Periodo,
               ISNULL(SUM(F.opLogradas), 0) AS opLogradas,
@@ -275,6 +275,11 @@ router.get(["/welcome/init", "/api/welcome/init"], async (req: Request, res: Res
               ISNULL(SUM(S.moraCpp), 0) AS moraCpp,
               ISNULL(SUM(S.moraDeficiente), 0) AS moraDeficiente,
               ISNULL(SUM(S.mora150), 0) AS mora150,
+              ISNULL(SUM(CASE
+                WHEN RTRIM(LTRIM(A.Periodo)) >= '202612' THEN
+                  CASE WHEN A.IdSAgencia IN ('10', '11', '12', '13') THEN 0 ELSE ISNULL(S.moraDeficiente, 0) END
+                ELSE ISNULL(S.mora150, 0)
+              END), 0) AS moraDescuentoNeto,
               ISNULL(SUM(S.sociosInicio), 0) AS sociosInicio,
               ISNULL(SUM(S.sociosActuales), 0) AS sociosActuales,
               ISNULL(SUM(S.sociosActivos), 0) AS sociosActivos,
@@ -320,8 +325,8 @@ router.get(["/welcome/init", "/api/welcome/init"], async (req: Request, res: Res
             ISNULL(ANT.carteraTotal, 0) AS carteraTotalAnt,
             (ISNULL(ACT.montoLogrado, 0) - ISNULL(ACT.repagos, 0)) AS crecimientoBruto,
             (ISNULL(ANT.montoLogrado, 0) - ISNULL(ANT.repagos, 0)) AS crecimientoBrutoAnt,
-            ((ISNULL(ACT.montoLogrado, 0) - ISNULL(ACT.repagos, 0)) - CASE WHEN ACT.Periodo >= '202612' THEN ISNULL(ACT.moraDeficiente, 0) ELSE ISNULL(ACT.mora150, 0) END) AS crecimientoNeto150,
-((ISNULL(ANT.montoLogrado, 0) - ISNULL(ANT.repagos, 0)) - CASE WHEN ANT.Periodo >= '202612' THEN ISNULL(ANT.moraDeficiente, 0) ELSE ISNULL(ANT.mora150, 0) END) AS crecimientoNeto150Ant,
+            ((ISNULL(ACT.montoLogrado, 0) - ISNULL(ACT.repagos, 0)) - ISNULL(ACT.moraDescuentoNeto, 0)) AS crecimientoNeto150,
+            ((ISNULL(ANT.montoLogrado, 0) - ISNULL(ANT.repagos, 0)) - ISNULL(ANT.moraDescuentoNeto, 0)) AS crecimientoNeto150Ant,
             ISNULL(ACT.moraCpp, 0) AS moraCpp,
             ISNULL(ANT.moraCpp, 0) AS moraCppAnt,
             ISNULL(ACT.moraDeficiente, 0) AS moraDeficiente,
@@ -628,6 +633,7 @@ router.get(["/welcome/init", "/api/welcome/init"], async (req: Request, res: Res
             R.[Estado_Mora] AS estadoMora,
             ISNULL(R.[Saldo_Capital], 0) AS saldoCapital,
             ISNULL(R.[Cuota_Mensual], 0) AS cuotaMensual,
+            ISNULL(R.[Monto_Notificacion], ISNULL(R.[Cuota_Mensual], 0)) AS montoNotificacion,
             ISNULL(R.[Cuotas_Atrasadas], 0) AS cuotasAtrasadas,
             ISNULL(R.[Dias_Atraso], 0) AS diasAtraso,
             ISNULL(R.[Cuotas_Pendientes], 0) AS cuotasPendientes,

@@ -89269,7 +89269,7 @@ async function smartCacheMiddleware(req, res, next) {
   }
   if (req.method !== "GET") {
     res.on("finish", () => {
-      if (res.statusCode >= 200 && res.statusCode < 300) {
+      if (res.statusCode >= 200 && res.statusCode < 300 && !res.locals?.smartCacheSynced) {
         const target = resolveBucket(req.path);
         target.store.clear();
         buckets.etl.store.clear();
@@ -89286,6 +89286,16 @@ async function smartCacheMiddleware(req, res, next) {
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
   res.setHeader("Pragma", "no-cache");
   res.setHeader("Expires", "0");
+  const existingExpose = String(res.getHeader("Access-Control-Expose-Headers") || "");
+  const mergedExpose = Array.from(
+    /* @__PURE__ */ new Set([
+      ...existingExpose.split(",").map((h) => h.trim()).filter(Boolean),
+      "X-Cache",
+      "X-Cache-Bucket",
+      "X-Data-Version"
+    ])
+  ).join(", ");
+  res.setHeader("Access-Control-Expose-Headers", mergedExpose);
   if (req.path.endsWith("/cache-clear")) {
     Object.values(buckets).forEach((b) => b.store.clear());
     return res.json({ ok: true, message: "Los 6 cach\xE9s fueron limpiados manualmente" });
@@ -89304,9 +89314,10 @@ async function smartCacheMiddleware(req, res, next) {
   }
   const originalJson = res.json.bind(res);
   res.json = (body) => {
+    const isWelcomeRoute = (req.originalUrl || "").toLowerCase().includes("/welcome/");
     if (res.statusCode >= 200 && res.statusCode < 300 && !body?.error) {
       activeBucket.store.set(cacheKey, body);
-      if (activeBucket.name !== "gerencial" && activeBucket.knownRoutes.size < 25 && req.originalUrl && (!req.originalUrl.includes("page=") || req.originalUrl.includes("page=1"))) {
+      if (activeBucket.name !== "gerencial" && !isWelcomeRoute && activeBucket.knownRoutes.size < 25 && req.originalUrl && (!req.originalUrl.includes("page=") || req.originalUrl.includes("page=1"))) {
         activeBucket.knownRoutes.add(req.originalUrl);
       }
     }
@@ -91869,6 +91880,7 @@ router17.get(["/welcome/init", "/api/welcome/init"], async (req, res) => {
             R.[Estado_Mora] AS estadoMora,
             ISNULL(R.[Saldo_Capital], 0) AS saldoCapital,
             ISNULL(R.[Cuota_Mensual], 0) AS cuotaMensual,
+            ISNULL(R.[Monto_Notificacion], ISNULL(R.[Cuota_Mensual], 0)) AS montoNotificacion,
             ISNULL(R.[Cuotas_Atrasadas], 0) AS cuotasAtrasadas,
             ISNULL(R.[Dias_Atraso], 0) AS diasAtraso,
             ISNULL(R.[Cuotas_Pendientes], 0) AS cuotasPendientes,

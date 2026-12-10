@@ -105,6 +105,40 @@ export function invalidateCacheBucket(bucketName?: BucketName) {
   buckets[bucketName]?.store.clear();
 }
 
+export async function syncAfterWrite(targets: BucketName[] = ["etl"], res?: Response) {
+  const unique = new Set<BucketName>([...targets, "etl", "vivo"]);
+  unique.forEach((b) => buckets[b]?.store.clear());
+
+  if (res) {
+    res.locals.smartCacheSynced = true;
+  }
+
+  try {
+    const result = await pool.request().query(`
+      SELECT
+        [Id],
+        CONVERT(VARCHAR(30), [UltimaActualizacion], 126) AS VersionIso,
+        FORMAT([UltimaActualizacion], 'dd/MM/yyyy · HH:mm:ss', 'es-PE') AS FechaFormateada
+      FROM [DWH_Gestion_Cartera].[dbo].[Log_Actualizacion] WITH (NOLOCK)
+      WHERE [Id] IN (1, 2, 3, 4, 5, 6)
+    `);
+
+    for (const row of result.recordset || []) {
+      const bucket = Object.values(buckets).find((b) => b.idLog === Number(row.Id));
+      if (!bucket) continue;
+
+      const latestVer = String(row.VersionIso || "v1");
+      bucket.lastFormattedDate = String(row.FechaFormateada || "");
+      if (bucket.version !== latestVer) {
+        bucket.version = latestVer;
+        bucket.store.clear();
+      }
+    }
+  } catch (err) {
+    console.error("⚠️ [SmartCache] Error sincronizando versión tras escritura:", err);
+  }
+}
+
 async function syncVersionsFromDatabase(): Promise<boolean> {
   if (isChecking) return false;
   isChecking = true;
@@ -259,7 +293,7 @@ export async function smartCacheMiddleware(req: Request, res: Response, next: Ne
 
   if (req.method !== "GET") {
     res.on("finish", () => {
-      if (res.statusCode >= 200 && res.statusCode < 300) {
+      if (res.statusCode >= 200 && res.statusCode < 300 && !res.locals?.smartCacheSynced) {
         const target = resolveBucket(req.path);
         target.store.clear();
         buckets.etl.store.clear();
@@ -277,6 +311,17 @@ export async function smartCacheMiddleware(req: Request, res: Response, next: Ne
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
   res.setHeader("Pragma", "no-cache");
   res.setHeader("Expires", "0");
+
+  const existingExpose = String(res.getHeader("Access-Control-Expose-Headers") || "");
+  const mergedExpose = Array.from(
+    new Set([
+      ...existingExpose.split(",").map((h) => h.trim()).filter(Boolean),
+      "X-Cache",
+      "X-Cache-Bucket",
+      "X-Data-Version",
+    ])
+  ).join(", ");
+  res.setHeader("Access-Control-Expose-Headers", mergedExpose);
 
   if (req.path.endsWith("/cache-clear")) {
     Object.values(buckets).forEach((b) => b.store.clear());
@@ -300,10 +345,12 @@ export async function smartCacheMiddleware(req: Request, res: Response, next: Ne
 
   const originalJson = res.json.bind(res);
   res.json = (body: any) => {
+    const isWelcomeRoute = (req.originalUrl || "").toLowerCase().includes("/welcome/");
     if (res.statusCode >= 200 && res.statusCode < 300 && !body?.error) {
       activeBucket.store.set(cacheKey, body);
       if (
         activeBucket.name !== "gerencial" &&
+        !isWelcomeRoute &&
         activeBucket.knownRoutes.size < 25 &&
         req.originalUrl &&
         (!req.originalUrl.includes("page=") || req.originalUrl.includes("page=1"))

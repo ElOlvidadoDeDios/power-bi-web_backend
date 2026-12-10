@@ -105,6 +105,11 @@ router.get(["/evolucion", "/api/evolucion"], async (req: Request, res: Response)
                 ISNULL(SUM(S.Mora9), 0) AS MoraCppTotal,
                 ISNULL(SUM(S.Mora31), 0) AS Mora31Total,
                 ISNULL(SUM(S.Mora150), 0) AS Mora150Total,
+                ISNULL(SUM(CASE
+                    WHEN RTRIM(LTRIM(S.Periodo)) >= '202612' THEN
+                        CASE WHEN AV.IdSAgencia IN ('10', '11', '12', '13') THEN 0 ELSE ISNULL(S.Mora31, 0) END
+                    ELSE ISNULL(S.Mora150, 0)
+                END), 0) AS MoraDescuentoNeto,
                 ISNULL(SUM(S.NroSociosAnterior), 0) AS SociosInicio,
                 ISNULL(SUM(S.NroSocios), 0) AS SociosActual,
                 ISNULL(SUM(S.NroSociosCancelados), 0) AS SociosCancelados,
@@ -124,7 +129,7 @@ router.get(["/evolucion", "/api/evolucion"], async (req: Request, res: Response)
             ISNULL(F.Repagos, 0) AS repagos,
             ISNULL(F.ColocacionNumReal, 0) AS colocacionNumReal,
             (ISNULL(F.ColocacionMonto, 0) - ISNULL(F.Repagos, 0)) AS crecimientoBruto,
-            ((ISNULL(F.ColocacionMonto, 0) - ISNULL(F.Repagos, 0)) - CASE WHEN S.Periodo >= '202612' THEN ISNULL(S.Mora31Total, 0) ELSE ISNULL(S.Mora150Total, 0) END) AS crecimientoNeto150,
+            ((ISNULL(F.ColocacionMonto, 0) - ISNULL(F.Repagos, 0)) - ISNULL(S.MoraDescuentoNeto, 0)) AS crecimientoNeto150,
             CASE WHEN @asesor <> '' THEN (ISNULL(F.MetaNumAsesor, 30) * 2500) ELSE ISNULL(MA.MetaMontoAgencia, 0) END AS colocacionMeta,
             CASE WHEN @asesor <> '' THEN ISNULL(F.MetaNumAsesor, 30) ELSE ISNULL(MA.MetaNumAgencia, 0) END AS colocacionNumMeta,
             COALESCE(NULLIF(CI.CarteraInicial, 0), S.CarteraStock, 0) AS carteraTotal,
